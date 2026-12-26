@@ -1,0 +1,52 @@
+name: CD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build --target runtime -t progree-web:1.0 .
+
+      - name: Create temporary Kubernetes cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: cd-test
+
+      - name: Load image into cluster
+        run: kind load docker-image progree-web:1.0 --name cd-test
+
+      - name: Create namespace and secret
+        run: |
+          kubectl create namespace progree
+          kubectl -n progree create secret generic redis-secret \
+            --from-literal=REDIS_PASSWORD="$(openssl rand -hex 16)"
+
+      - name: Deploy Redis and web app
+        run: |
+          kubectl apply -f k8s/redis.yaml -f k8s/web.yaml
+          kubectl -n progree rollout status deployment/redis --timeout=120s
+          kubectl -n progree rollout status deployment/web --timeout=120s
+
+      - name: Smoke test
+        run: |
+          kubectl -n progree port-forward svc/web 8000:80 &
+          curl --fail --retry 10 --retry-delay 3 --retry-connrefused http://localhost:8000/health
+
+      - name: Publish image
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker tag progree-web:1.0 "$IMAGE:latest"
+          docker push "$IMAGE:latest"
